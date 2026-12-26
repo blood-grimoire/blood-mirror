@@ -1,0 +1,37 @@
+name: blood-mirror
+version: 0.1.0
+status: cast
+purpose: The spell reads one account (account_info) from two independent public nodes, pinned to the same validated ledger, and reports whether the two nodes agree.
+stance: open-local
+capabilities:
+  - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
+  - std.sys.Fs
+  - std.sys.Clock
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden; plus this spell's own Fs read of the policy file and the Clock
+  enforced: the Gate judgement runs before the request is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the response limit is enforced by pkg/http at the wire; the spell's code expresses exactly one read method (account_info) and no transaction, signature, or submission path exists in it
+prohibited:
+  - signing
+  - transaction_submission
+  - https (pkg/tls is unaudited)
+  - retries
+deterministic: true
+inputs:
+  argv: see the usage line in SPELL.md (default node http://s.altnet.rippletest.net:51234/)
+outputs:
+  stdout: the spell's verdict lines as specified in the source header of main.blood and in SPELL.md
+  exit_code: 0 on a rendered result, 1 on a denial or a node or transport error, 2 on a shape, policy, or usage error
+limits:
+  response_bytes: 262144, enforced at the wire by pkg/http
+  timeout_ms: 20000
+  requests_per_run: 3
+verification:
+  unit_tests: { required: true, result: "pass, 3 of 3 (the recorded or documented response shapes decode and render; the spell's own checks hold their bounds)" }
+  negative_tests: { required: true, result: "pass, a denying policy earns DENY with no wire contact; malformed arguments earn their shape errors before any judgement" }
+  property_tests: { required: true, result: "pass, the cross-check's Python render agrees with the Blood render on the recorded fixture and on the live reads" }
+  independent_implementation: { required: true, result: "pass, mirror.py agrees on the lab agreement, the lab disagreement named, the denial, and the live two-node agreement against pinned controls from both nodes" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12

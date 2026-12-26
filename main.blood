@@ -1,0 +1,629 @@
+// Blood Mirror — a read-only two-node XRPL account observer
+// written in Blood, of the blood-grimoire house. One of the
+// thirteen Batch B casts of the exsanguination map: the read
+// family.
+//
+// The law of this spell, stated in its own house: Mirror reads
+// one account from two independent public nodes, pinned to the
+// same validated ledger, and reports whether the two nodes
+// agree. The spell never signs. The spell never submits. The
+// only method it speaks is account_info, and account_info
+// changes nothing on any ledger.
+//
+// Usage: blood_mirror <policy-file> <account> [node-a] [node-b]
+//   Node A defaults to http://s.altnet.rippletest.net:51234/ —
+//   a public XRPL testnet rippled node in its plain-HTTP form.
+//   Node B defaults to http://clio.altnet.rippletest.net:51233/ —
+//   the public testnet Clio server, a different software stack
+//   reading the same ledger. Both URLs meet the Gate before any
+//   wire work: the policy names both hosts and both ports, or
+//   the spell does not run.
+//
+// Verdicts:
+//   MIRROR account=<a> node_a=<u> node_b=<u> ledger_index=<n>
+//   MIRROR_FIELD balance a=<drops> b=<drops> same=<b>
+//   MIRROR_FIELD sequence a=<n> b=<n> same=<b>
+//   MIRROR_FIELD owner_count a=<n> b=<n> same=<b>
+//   MIRROR_FIELD flags a=<n> b=<n> same=<b>
+//   MIRROR_VERDICT agree=<b>
+//   WITNESS node=<u> ledger_index=<n> retrieved_unix=<t>
+//        validated=<b>
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim)
+//                                     exit 1
+//   MIRROR_ERROR error=<node error | bad_response | transport |
+//        not_validated> ...           exit 1
+//   MIRROR_ERROR account_shape account=<a>   exit 2
+//   POLICY_ERROR ... (as Blood Gate)  exit 2
+//   MIRROR_ERROR usage                exit 2
+//
+// The pin is the method: the spell first reads the account from
+// node A at the validated ledger and takes that ledger's index,
+// then reads the account from both nodes at that exact index.
+// Two reads of one ledger cannot drift apart in time, so any
+// difference the spell reports is a difference between the
+// nodes, not between two moments. A disagreement is a
+// successful observation, not a failure: the verdict prints
+// agree=false, the differing fields stand named with both
+// values, and the exit code stays 0. Errors — a node down, a
+// node error, an unvalidated first read — exit 1.
+//
+// The account meets the Census shape check before the wire:
+// length, a leading 'r', the XRPL base58 alphabet. Shape only,
+// no checksum, stated in the open as Census stated it.
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs read of the policy
+// file, the Clock for the witness line, and Stdio. Plain HTTP
+// only: pkg/tls is unaudited. The spell holds no keys and signs
+// nothing.
+
+namespace blood_mirror
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+priv fn in_alphabet(b: u8) -> bool {
+    let alphabet = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+    let i: u64 = 0
+    while i < alphabet.len() {
+        if alphabet.byte(i) == b { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Shape only: length, the leading 'r', and the alphabet. Not a checksum.
+pub fn account_shape_ok(account: str) -> bool {
+    if account.len() < 25 || account.len() > 35 { return false }
+    if account.byte(0) != 114 { return false }
+    let i: u64 = 0
+    while i < account.len() {
+        if !in_alphabet(account.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+@derive(std.Json)
+struct AcctData {
+    Account: str,
+    Balance: str,
+    Flags: u64,
+    OwnerCount: u64,
+    Sequence: u64,
+}
+
+@derive(std.Json)
+struct RpcResult {
+    account_data: Option<AcctData>,
+    error: Option<str>,
+    ledger_current_index: Option<u64>,
+    ledger_index: Option<u64>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct MirrorResponse {
+    result: RpcResult,
+}
+
+pub fn decode_response(text: str) -> MirrorResponse fails { std.json.Bad } {
+    std.json.decode<MirrorResponse>(text.trim())?
+}
+
+fn fetch(node: str, body: str) -> (str, bool) needs { http.Client } {
+    try {
+        let reply = post(node, body)?
+        (reply, true)
+    } catch {
+        http.ClientError.Request { .. } => ("", false),
+        http.ClientError.Response { .. } => ("", false),
+    }
+}
+
+// One account read. Returns (data, ledger_index, validated,
+// error_word, ok): on a node error the error word is the node's
+// own, and ok is false.
+fn read_account(node: str, body: str) -> (Option<AcctData>, u64, bool, str) needs { http.Client } {
+    let fetched = fetch(node, body)
+    if !fetched.1 {
+        return (Option<AcctData>.None, 0, false, "transport")
+    }
+    let decoded: Option<MirrorResponse> = try {
+        .Some(decode_response(fetched.0)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match decoded {
+        Option.None => (Option<AcctData>.None, 0, false, "bad_response"),
+        Option.Some(resp) => {
+            let r = resp.result
+            if r.error is Some(e) {
+                return (Option<AcctData>.None, 0, false, e.clone())
+            }
+            let idx = r.ledger_current_index ?? (r.ledger_index ?? 0)
+            (r.account_data, idx, r.validated ?? false, "")
+        }
+    }
+}
+
+// The comparison: four fields, each named with both values and
+// its verdict. Returns (lines, agree).
+pub fn compare(a: AcctData, b: AcctData) -> (str, bool) {
+    let out = ""
+    let agree = true
+    let same_bal = a.Balance == b.Balance
+    out.push("MIRROR_FIELD balance a=${a.Balance} b=${b.Balance} same=$same_bal\n")
+    if !same_bal { agree = false }
+    let same_seq = a.Sequence == b.Sequence
+    out.push("MIRROR_FIELD sequence a=${a.Sequence} b=${b.Sequence} same=$same_seq\n")
+    if !same_seq { agree = false }
+    let same_own = a.OwnerCount == b.OwnerCount
+    out.push("MIRROR_FIELD owner_count a=${a.OwnerCount} b=${b.OwnerCount} same=$same_own\n")
+    if !same_own { agree = false }
+    let same_flags = a.Flags == b.Flags
+    out.push("MIRROR_FIELD flags a=${a.Flags} b=${b.Flags} same=$same_flags\n")
+    if !same_flags { agree = false }
+    (out, agree)
+}
+
+// The whole spell: three reads, one verdict. Returns output and
+// exit code.
+fn run(node_a: str, node_b: str, acct: str, now: i64) -> (str, u8) needs { http.Client } {
+    let body_v = "{\"method\":\"account_info\",\"params\":[{\"account\":\"$acct\",\"ledger_index\":\"validated\"}]}"
+    let first = read_account(node_a, body_v)
+    match first.0 {
+        Option.None => ("MIRROR_ERROR error=${first.3} node=$node_a\n", 1),
+        Option.Some(_data0) => {
+            let ledger = first.1
+            if !first.2 {
+                return ("MIRROR_ERROR error=not_validated node=$node_a\n", 1)
+            }
+            let body_p = "{\"method\":\"account_info\",\"params\":[{\"account\":\"$acct\",\"ledger_index\":$ledger}]}"
+            let ra = read_account(node_a, body_p)
+            match ra.0 {
+                Option.None => ("MIRROR_ERROR error=${ra.3} node=$node_a\n", 1),
+                Option.Some(data_a) => {
+                    let rb = read_account(node_b, body_p)
+                    match rb.0 {
+                        Option.None => ("MIRROR_ERROR error=${rb.3} node=$node_b\n", 1),
+                        Option.Some(data_b) => {
+                            let (fields, agree) = compare(data_a, data_b)
+                            let out = "MIRROR account=$acct node_a=$node_a node_b=$node_b ledger_index=$ledger\n"
+                            out.push(fields)
+                            out.push("MIRROR_VERDICT agree=$agree\nWITNESS node=$node_a ledger_index=$ledger retrieved_unix=$now validated=true\n")
+                            (out, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("MIRROR_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else if !account_shape_ok(args[1]) {
+                std.sys.Stdio.write_out("MIRROR_ERROR account_shape account=${args[1]}\n")?
+                2
+            } else {
+                let node_a = if args.len() > 2 { args[2].clone() } else { "http://s.altnet.rippletest.net:51234/" }
+                let node_b = if args.len() > 3 { args[3].clone() } else { "http://clio.altnet.rippletest.net:51233/" }
+                let verdict_a = judge(pol, node_a)
+                let verdict_b = judge(pol, node_b)
+                if verdict_a.starts_with("DENY") {
+                    std.sys.Stdio.write_out("${verdict_a}\n")?
+                    1
+                } else if verdict_b.starts_with("DENY") {
+                    std.sys.Stdio.write_out("${verdict_b}\n")?
+                    1
+                } else {
+                    let acct = args[1]
+                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                        let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let (out, code) = run(node_a, node_b, acct, now)
+                        std.sys.Stdio.write_out(out)?
+                        code
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "identical accounts agree on every field" {
+    let a = AcctData { Account: "rAcct", Balance: "123456", Flags: 0, OwnerCount: 2, Sequence: 794100 }
+    let b = AcctData { Account: "rAcct", Balance: "123456", Flags: 0, OwnerCount: 2, Sequence: 794100 }
+    let (out, agree) = compare(a, b)
+    assert agree
+    assert out == "MIRROR_FIELD balance a=123456 b=123456 same=true\nMIRROR_FIELD sequence a=794100 b=794100 same=true\nMIRROR_FIELD owner_count a=2 b=2 same=true\nMIRROR_FIELD flags a=0 b=0 same=true\n"
+}
+
+test "a differing balance is named, not hidden" {
+    let a = AcctData { Account: "rAcct", Balance: "123456", Flags: 0, OwnerCount: 2, Sequence: 794100 }
+    let b = AcctData { Account: "rAcct", Balance: "999999", Flags: 0, OwnerCount: 2, Sequence: 794100 }
+    let (out, agree) = compare(a, b)
+    assert !agree
+    assert out.starts_with("MIRROR_FIELD balance a=123456 b=999999 same=false\n")
+}
+
+test "the recorded account shape decodes" {
+    let text = "{\"result\":{\"account_data\":{\"Account\":\"r4p5dvZ9qg4Uy5Ct8GZFDkqmvam52rvEML\",\"Balance\":\"10000000\",\"Flags\":0,\"OwnerCount\":0,\"Sequence\":794090},\"ledger_current_index\":794195,\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    assert resp.result.account_data is Some(_)
+    assert resp.result.ledger_current_index is Some(794195)
+}
+
+fn post(url: str, body_text: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(262144)
+    let resp = http.Client.execute(req)?
+    std.text.from_utf8_lossy(resp.bytes())
+}

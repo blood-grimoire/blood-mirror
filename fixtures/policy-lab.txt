@@ -1,0 +1,8 @@
+# Mirror laboratory policy: two Blood Mock stubs on loopback,
+# one per node, so the lab can stage agreement and disagreement.
+scheme http
+host 127.0.0.1
+port 8922
+port 8923
+allow_http true
+allow_private true

@@ -1,0 +1,16 @@
+# Mirror testnet policy: two named public testnet nodes, plain
+# HTTP - the rippled node and the Clio server, a different stack
+# reading the same ledger. Both hosts and both ports stand named
+# here, or the Gate refuses the run.
+# allow_private is true for the resolution layer only: this VM
+# resolves public names into the sandbox proxy range, and
+# pkg/http refuses non-global resolved addresses without it. The
+# exception is written here, in the open, and the host lines
+# above it are exact.
+scheme http
+host s.altnet.rippletest.net
+host clio.altnet.rippletest.net
+port 51234
+port 51233
+allow_http true
+allow_private true
